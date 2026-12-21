@@ -1,0 +1,154 @@
+name: Build HGhub KUBB iOS IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios:
+    name: iOS Build (IPA)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    env:
+      APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify original ZIP and prepare player
+        shell: bash
+        run: |
+          set -eu
+          echo '0c139238025d9e2a2231289c27289616567134bd41969fcca7c9deeeea1b950c  HGhub-KUBB-iOS-source.zip' | shasum -a 256 -c -
+          unzip -qo HGhub-KUBB-iOS-source.zip -x '.github/*'
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          f=Path('src-tauri/kubb.m')
+          s=f.read_text()
+          s=s.replace('@property(nonatomic,strong) UIBarButtonItem *backItem;', '''@property(nonatomic,strong) UIBarButtonItem *backItem;
+          @property(nonatomic,strong) UIBarButtonItem *progressItem;
+          @property(nonatomic,weak) NSTimer *ticker;
+          @property(nonatomic,copy) NSString *lastPage;
+          @property(nonatomic) double lastPosition;
+          @property(nonatomic) double continuous;
+          @property(nonatomic) BOOL checking;''')
+          s=s.replace('    [self refresh];','''    self.progressItem = [[UIBarButtonItem alloc] initWithTitle:@"点击正片播放" style:UIBarButtonItemStylePlain target:nil action:nil];
+              self.progressItem.enabled = NO;
+              UIBarButtonItem *gap = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+              self.toolbarItems = @[
+                  [[UIBarButtonItem alloc] initWithTitle:@"首页" style:UIBarButtonItemStylePlain target:self action:@selector(homePage)],
+                  gap,
+                  [[UIBarButtonItem alloc] initWithTitle:@"测第172集" style:UIBarButtonItemStylePlain target:self action:@selector(testEpisode)],
+                  [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+                  self.progressItem,
+                  [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+                  [[UIBarButtonItem alloc] initWithTitle:@"浏览器" style:UIBarButtonItemStylePlain target:self action:@selector(browserFallback)]
+              ];
+              [self.navigationController setToolbarHidden:NO animated:NO];
+              __weak HGKubbController *weakSelf = self;
+              self.ticker = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
+                  if (!weakSelf) { [timer invalidate]; return; }
+                  [weakSelf sampleProgress];
+              }];
+              [self refresh];''')
+          s=s.replace('- (void)refresh {','''- (void)homePage {
+              [self.site loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.kubb.tv/"]]];
+          }
+          - (void)testEpisode {
+              [self.site loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.kubb.tv/play/qXvszbfSdq5?id=4Bc5sy43Cx9"]]];
+          }
+          - (void)browserFallback {
+              NSURL *url = self.site.URL;
+              if (![self allowed:url]) url = [NSURL URLWithString:@"https://www.kubb.tv/"];
+              [self.site pauseAllMediaPlaybackWithCompletionHandler:nil];
+              [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+          }
+          - (void)sampleProgress {
+              if (self.checking || !self.site || ![self allowed:self.site.URL]) return;
+              self.checking = YES;
+              NSString *page = self.site.URL.absoluteString;
+              NSString *js = @"(() => {const v=Array.from(document.querySelectorAll('video')).find(x=>x.duration>300 && x.videoWidth>0 && !x.paused && !x.seeking && x.readyState>=3);return v?v.currentTime:-1})()";
+              [self.site evaluateJavaScript:js completionHandler:^(id value, NSError *error) {
+                  self.checking = NO;
+                  double pos = !error && [value isKindOfClass:NSNumber.class] ? [value doubleValue] : -1;
+                  double delta = pos - self.lastPosition;
+                  if (pos < 0 || self.lastPosition < 0 || ![page isEqualToString:self.lastPage] || delta <= 0 || delta > 2.5)
+                      self.continuous = 0;
+                  else self.continuous += delta;
+                  self.lastPosition = pos;
+                  self.lastPage = page;
+                  self.progressItem.title = pos < 0 ? @"等待正片" : (self.continuous >= 30 ? @"已播30秒" : [NSString stringWithFormat:@"播放 %.0fs", self.continuous]);
+              }];
+          }
+          - (void)refresh {''')
+          s=s.replace('    [self.site stopLoading];','    [self.ticker invalidate];\n    [self.site stopLoading];')
+          s=s.replace('    config.allowsInlineMediaPlayback = YES;', '    config.allowsInlineMediaPlayback = YES;\n    config.defaultWebpagePreferences.preferredContentMode = WKContentModeDesktop;')
+          s=s.replace('@property(nonatomic,strong) WKWebView *site;', '@property(nonatomic,strong) WKWebView *site;\n- (BOOL)allowed:(NSURL *)url;')
+          s=s.replace('    self.title = @"KUBB · kubb.tv";','    self.title = @"KUBB";')
+          assert 'testEpisode' in s and 'sampleProgress' in s
+          f.write_text(s)
+          PYTHON
+          xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -fobjc-arc -fblocks -fsyntax-only src-tauri/kubb.m
+
+      - name: 对齐版本号
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+            V="${V%-ios}"
+          else
+            V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          node -e "const fs=require('fs');for(const p of ['src-tauri/tauri.conf.json','package.json']){const j=JSON.parse(fs.readFileSync(p));j.version=process.argv[1];fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')}" "$V"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ios-build
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 初始化 iOS Xcode 工程
+        run: |
+          pnpm tauri ios init --ci
+          # 确保 iOS Info.plist（含 ~iphone / ~ipad 变体）支持横竖屏切换及 ATS
+          for plist in $(find src-tauri/gen/apple -name "Info.plist" 2>/dev/null); do
+            for key in "UISupportedInterfaceOrientations" "UISupportedInterfaceOrientations~iphone" "UISupportedInterfaceOrientations~ipad"; do
+              /usr/libexec/PlistBuddy -c "Delete :${key}" "$plist" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :${key} array" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:0 string UIInterfaceOrientationPortrait" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:1 string UIInterfaceOrientationLandscapeLeft" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:2 string UIInterfaceOrientationLandscapeRight" "$plist"
+            done
+          done
+        env:
+          APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
+
+      - name: 构建 iOS 应用与打包 IPA
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: bash scripts/build-ios-unsigned.sh "$APP_VERSION"
+
+      - name: 上传 IPA 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: HGhub-iOS-IPA
+          path: artifacts/*
+          if-no-files-found: error
+
